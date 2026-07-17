@@ -1,4 +1,5 @@
 配置文件参数：
+[code]
 # 基础配置
 name=Site Name
 host=127.0.0.1
@@ -21,3 +22,4 @@ php_cgi_path=C:\php\php8.1\php-cgi.exe
 # URL重写规则（可选，多条规则按顺序匹配）
 rewrite=^/article/(\d+)$=/article.php?id=$1
 rewrite=^/category/(\w+)$=/category.php?name=$1
+[/code]
