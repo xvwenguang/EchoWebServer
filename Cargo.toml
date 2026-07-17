@@ -1,0 +1,14 @@
+[package]
+name = "Echo"
+version = "0.1.0"
+authors = "景耀"
+edition = "2024"
+description = "A minimalist web server written in Rust and powered by AI."
+
+[dependencies]
+rustls = { version = "0.23", features = ["ring"] }
+rcgen = "0.12"
+rustls-pemfile = "1.0"
+rustls-pki-types = "1.0"
+ureq = { version = "2.9", features = ["tls"] }
+regex = "1.10"

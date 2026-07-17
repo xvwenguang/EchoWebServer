@@ -1,0 +1,80 @@
+
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Rust Web Server</title>
+    <style>
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, sans-serif;
+            max-width: 800px;
+            margin: 0 auto;
+            padding: 40px 20px;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            min-height: 100vh;
+            color: white;
+        }
+        .container {
+            background: rgba(255, 255, 255, 0.15);
+            backdrop-filter: blur(10px);
+            border-radius: 16px;
+            padding: 40px;
+            box-shadow: 0 8px 32px rgba(0, 0, 0, 0.2);
+        }
+        h1 {
+            font-size: 2.5rem;
+            margin-bottom: 20px;
+            text-align: center;
+        }
+        p {
+            font-size: 1.1rem;
+            line-height: 1.8;
+            opacity: 0.9;
+        }
+        .features {
+            margin-top: 30px;
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 20px;
+        }
+        .feature {
+            background: rgba(255, 255, 255, 0.1);
+            padding: 20px;
+            border-radius: 12px;
+            text-align: center;
+        }
+        .feature h3 {
+            margin-bottom: 10px;
+        }
+        code {
+            background: rgba(0, 0, 0, 0.2);
+            padding: 4px 8px;
+            border-radius: 4px;
+            font-family: 'Fira Code', monospace;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>🚀 Rust Web Server</h1>
+        <p>欢迎使用 Rust 多线程 Web 服务器！</p>
+        <p>这是一个基于 Rust 标准库构建的高性能多线程 HTTP 服务器。</p>
+        
+        <div class="features">
+            <div class="feature">
+                <h3>⚡ 多线程</h3>
+                <p>每个请求由独立线程处理，充分利用多核 CPU</p>
+            </div>
+            <div class="feature">
+                <h3>📁 静态文件</h3>
+                <p>支持 HTML、CSS、JS、图片等静态资源</p>
+            </div>
+            <div class="feature">
+                <h3>🔧 可配置</h3>
+                <p>灵活的服务器配置选项</p>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
