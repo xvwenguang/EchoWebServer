@@ -12,3 +12,5 @@ rustls-pemfile = "1.0"
 rustls-pki-types = "1.0"
 ureq = { version = "2.9", features = ["tls"] }
 regex = "1.10"
+quinn = { version = "0.11", default-features = false, features = ["rustls"] }
+futures = "0.3"

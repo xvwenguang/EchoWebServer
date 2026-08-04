@@ -12,6 +12,8 @@ use rcgen::generate_simple_self_signed;
 use rustls_pemfile;
 use ureq;
 use regex::Regex;
+use quinn::Endpoint as QuinnEndpoint;
+use quinn::crypto::rustls::QuicServerConfig;
 
 #[derive(Clone)]
 struct SiteConfig {
@@ -27,6 +29,7 @@ struct SiteConfig {
     proxy_pass: Option<String>,
     php_cgi_path: Option<String>,
     rewrite_rules: Vec<(Arc<Regex>, String)>,
+    http_version: String,
 }
 
 impl Default for SiteConfig {
@@ -44,6 +47,7 @@ impl Default for SiteConfig {
             proxy_pass: None,
             php_cgi_path: None,
             rewrite_rules: Vec::new(),
+            http_version: "3.0".to_string(),
         }
     }
 }
@@ -132,6 +136,14 @@ fn parse_config_file(path: &Path) -> Option<SiteConfig> {
                     }
                 }
             }
+            "http_version" => {
+                let v = value.trim().to_string();
+                if ["1.0", "1.1", "2.0", "3.0"].contains(&v.as_str()) {
+                    config.http_version = v;
+                } else {
+                    eprintln!("Invalid http_version '{}', using 3.0", value);
+                }
+            }
             _ => {}
         }
     }
@@ -198,6 +210,25 @@ fn apply_rewrite_rules(path: &str, rules: &[(Arc<Regex>, String)]) -> String {
     result
 }
 
+fn get_alpn_protocols(http_version: &str) -> Vec<Vec<u8>> {
+    match http_version {
+        "1.0" => vec![b"http/1.1".to_vec()],
+        "1.1" => vec![b"http/1.1".to_vec()],
+        "2.0" => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        "3.0" => vec![b"h3".to_vec(), b"h2".to_vec(), b"http/1.1".to_vec()],
+        _ => vec![b"http/1.1".to_vec()],
+    }
+}
+
+fn response_version_line(http_version: &str) -> &'static str {
+    match http_version {
+        "1.0" => "HTTP/1.0",
+        "2.0" => "HTTP/2",
+        "3.0" => "HTTP/3",
+        _ => "HTTP/1.1",
+    }
+}
+
 fn parse_request(request: &str) -> (&str, &str, &str, &str, &str) {
     let lines: Vec<&str> = request.lines().collect();
     if lines.is_empty() {
@@ -250,7 +281,7 @@ fn handle_client<R: Read + Write>(
             let response = match method {
                 "GET" => handle_request(&method, &path, &body, &config),
                 "POST" => handle_request(&method, &path, &body, &config),
-                _ => build_response(405, "Method Not Allowed", "text/plain", b"405 Method Not Allowed"),
+                _ => build_response(&config.http_version, 405, "Method Not Allowed", "text/plain", b"405 Method Not Allowed"),
             };
 
             if let Err(e) = stream.write_all(&response) {
@@ -264,6 +295,7 @@ fn handle_client<R: Read + Write>(
 }
 
 fn handle_request(method: &str, path: &str, body: &str, config: &SiteConfig) -> Vec<u8> {
+    let http_ver = &config.http_version;
     let rewritten_path = if !config.rewrite_rules.is_empty() {
         apply_rewrite_rules(path, &config.rewrite_rules)
     } else {
@@ -271,12 +303,12 @@ fn handle_request(method: &str, path: &str, body: &str, config: &SiteConfig) -> 
     };
 
     if let Some(proxy_pass) = &config.proxy_pass {
-        return handle_proxy_request(method, &rewritten_path, body, proxy_pass);
+        return handle_proxy_request(method, &rewritten_path, body, proxy_pass, http_ver);
     }
 
     if rewritten_path.ends_with(".php") {
         if let Some(php_cgi) = &config.php_cgi_path {
-            return handle_php_request(method, &rewritten_path, body, php_cgi, &config.static_dir);
+            return handle_php_request(method, &rewritten_path, body, php_cgi, &config.static_dir, http_ver);
         }
     }
 
@@ -289,15 +321,15 @@ fn handle_request(method: &str, path: &str, body: &str, config: &SiteConfig) -> 
     match fs::read(&file_path) {
         Ok(content) => {
             let content_type = get_content_type(&file_path.as_path());
-            build_response(200, "OK", content_type, &content)
+            build_response(http_ver, 200, "OK", content_type, &content)
         }
         Err(_) => {
-            build_response(404, "Not Found", "text/plain", b"404 Not Found")
+            build_response(http_ver, 404, "Not Found", "text/plain", b"404 Not Found")
         }
     }
 }
 
-fn handle_proxy_request(method: &str, path: &str, body: &str, proxy_pass: &str) -> Vec<u8> {
+fn handle_proxy_request(method: &str, path: &str, body: &str, proxy_pass: &str, http_version: &str) -> Vec<u8> {
     let proxy_url = if proxy_pass.ends_with('/') {
         format!("{}{}", proxy_pass, path.strip_prefix('/').unwrap_or(path))
     } else {
@@ -322,16 +354,16 @@ fn handle_proxy_request(method: &str, path: &str, body: &str, proxy_pass: &str) 
             let content_type = response.header("Content-Type").unwrap_or("application/octet-stream").to_string();
             
             match response.into_string() {
-                Ok(body) => build_response(status_code, status_text, &content_type, body.as_bytes()),
+                Ok(body) => build_response(http_version, status_code, status_text, &content_type, body.as_bytes()),
                 Err(e) => {
                     eprintln!("Failed to read proxy response: {}", e);
-                    build_response(502, "Bad Gateway", "text/plain", b"502 Bad Gateway")
+                    build_response(http_version, 502, "Bad Gateway", "text/plain", b"502 Bad Gateway")
                 }
             }
         }
         Err(e) => {
             eprintln!("Proxy request failed: {}", e);
-            build_response(503, "Service Unavailable", "text/plain", b"503 Service Unavailable")
+            build_response(http_version, 503, "Service Unavailable", "text/plain", b"503 Service Unavailable")
         }
     }
 }
@@ -350,11 +382,11 @@ fn get_content_type(path: &Path) -> &str {
     }
 }
 
-fn handle_php_request(method: &str, path: &str, body: &str, php_cgi_path: &str, static_dir: &str) -> Vec<u8> {
+fn handle_php_request(method: &str, path: &str, body: &str, php_cgi_path: &str, static_dir: &str, http_version: &str) -> Vec<u8> {
     let script_path = Path::new(static_dir).join(path.strip_prefix('/').unwrap_or(path));
     
     if !script_path.exists() {
-        return build_response(404, "Not Found", "text/plain", b"404 Not Found");
+        return build_response(http_version, 404, "Not Found", "text/plain", b"404 Not Found");
     }
 
     let script_path_str = script_path.to_string_lossy().to_string();
@@ -419,24 +451,25 @@ fn handle_php_request(method: &str, path: &str, body: &str, php_cgi_path: &str, 
                         _ => "Unknown",
                     };
 
-                    build_response(status_line, status_text, content_type, body)
+                    build_response(http_version, status_line, status_text, content_type, body)
                 } else {
-                    build_response(200, "OK", "text/html", &stdout)
+                    build_response(http_version, 200, "OK", "text/html", &stdout)
                 }
             } else {
                 eprintln!("PHP error: {}", String::from_utf8_lossy(&output.stderr));
-                build_response(500, "Internal Server Error", "text/plain", b"500 Internal Server Error")
+                build_response(http_version, 500, "Internal Server Error", "text/plain", b"500 Internal Server Error")
             }
         }
         Err(e) => {
             eprintln!("Failed to execute PHP-CGI: {}", e);
-            build_response(503, "Service Unavailable", "text/plain", b"503 Service Unavailable")
+            build_response(http_version, 503, "Service Unavailable", "text/plain", b"503 Service Unavailable")
         }
     }
 }
 
-fn build_response(status_code: u16, status_text: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
+fn build_response(http_version: &str, status_code: u16, status_text: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
     let content_length = body.len().to_string();
+    let version_line = response_version_line(http_version);
     let headers = HashMap::from([
         ("Content-Type", content_type),
         ("Content-Length", &content_length),
@@ -444,7 +477,7 @@ fn build_response(status_code: u16, status_text: &str, content_type: &str, body:
         ("Connection", "close"),
     ]);
 
-    let mut response = format!("HTTP/1.1 {} {}\r\n", status_code, status_text).into_bytes();
+    let mut response = format!("{} {} {}\r\n", version_line, status_code, status_text).into_bytes();
 
     for (key, value) in headers {
         response.extend_from_slice(format!("{}: {}\r\n", key, value).as_bytes());
@@ -583,9 +616,9 @@ fn init_site_static(config: &SiteConfig) {
     }
 }
 
-fn load_or_generate_cert(config: &SiteConfig) -> Option<ServerConfig> {
-    let cert_path = config.cert_path.as_deref();
-    let key_path = config.key_path.as_deref();
+fn load_or_generate_cert(site_cfg: &SiteConfig) -> Option<ServerConfig> {
+    let cert_path = site_cfg.cert_path.as_deref();
+    let key_path = site_cfg.key_path.as_deref();
 
     if let (Some(cert_path), Some(key_path)) = (cert_path, key_path) {
         match (fs::read(cert_path), fs::read(key_path)) {
@@ -608,7 +641,7 @@ fn load_or_generate_cert(config: &SiteConfig) -> Option<ServerConfig> {
                     }
                 };
                 
-                let mut config = match ServerConfig::builder()
+                let mut tls_server_config = match ServerConfig::builder()
                         .with_client_cert_verifier(Arc::new(rustls::server::NoClientAuth))
                         .with_single_cert(vec![CertificateDer::from(cert)], PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key))) {
                     Ok(c) => c,
@@ -617,8 +650,8 @@ fn load_or_generate_cert(config: &SiteConfig) -> Option<ServerConfig> {
                         return None;
                     }
                 };
-                config.alpn_protocols = vec![b"http/1.1".to_vec()];
-                return Some(config);
+                tls_server_config.alpn_protocols = get_alpn_protocols(&site_cfg.http_version);
+                return Some(tls_server_config);
             }
             _ => {
                 eprintln!("Failed to load certificate files, generating self-signed cert");
@@ -626,9 +659,9 @@ fn load_or_generate_cert(config: &SiteConfig) -> Option<ServerConfig> {
         }
     }
 
-    let mut domains = config.domains.clone();
+    let mut domains = site_cfg.domains.clone();
     if domains.is_empty() {
-        domains.push(format!("{}", config.host));
+        domains.push(format!("{}", site_cfg.host));
     }
 
     let cert = match generate_simple_self_signed(domains.clone()) {
@@ -647,7 +680,7 @@ fn load_or_generate_cert(config: &SiteConfig) -> Option<ServerConfig> {
     };
     let key_der = cert.serialize_private_key_der();
 
-    let mut config = match ServerConfig::builder()
+    let mut tls_server_config = match ServerConfig::builder()
         .with_client_cert_verifier(Arc::new(rustls::server::NoClientAuth))
         .with_single_cert(vec![CertificateDer::from(cert_der)], PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der))) {
         Ok(c) => c,
@@ -656,11 +689,11 @@ fn load_or_generate_cert(config: &SiteConfig) -> Option<ServerConfig> {
             return None;
         }
     };
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    tls_server_config.alpn_protocols = get_alpn_protocols(&site_cfg.http_version);
 
     println!("✅ Generated self-signed certificate for domains: {}", domains.join(", "));
 
-    Some(config)
+    Some(tls_server_config)
 }
 
 fn start_http_server(port: u16, host: String, sites: Vec<SiteConfig>) {
@@ -709,6 +742,7 @@ fn start_http_server(port: u16, host: String, sites: Vec<SiteConfig>) {
             proxy_pass: None,
             php_cgi_path: None,
             rewrite_rules: Vec::new(),
+            http_version: "3.0".to_string(),
         })
     });
 
@@ -725,7 +759,7 @@ fn start_http_server(port: u16, host: String, sites: Vec<SiteConfig>) {
 
     println!("\n=== HTTP Port {} ===", port);
     for site in &sites {
-        println!("  🚀 Site '{}'", site.name);
+        println!("  🚀 Site '{}' (HTTP/{})", site.name, site.http_version);
         if let Some(proxy) = &site.proxy_pass {
             println!("     📡 Proxy: {}", proxy);
         } else if let Some(php) = &site.php_cgi_path {
@@ -803,6 +837,7 @@ fn start_https_server(port: u16, host: String, sites: Vec<SiteConfig>) {
             proxy_pass: None,
             php_cgi_path: None,
             rewrite_rules: Vec::new(),
+            http_version: "3.0".to_string(),
         })
     });
 
@@ -827,7 +862,7 @@ fn start_https_server(port: u16, host: String, sites: Vec<SiteConfig>) {
 
     println!("\n=== HTTPS Port {} ===", port);
     for site in &sites {
-        println!("  🚀 Site '{}'", site.name);
+        println!("  🚀 Site '{}' (HTTP/{})", site.name, site.http_version);
         if let Some(proxy) = &site.proxy_pass {
             println!("     📡 Proxy: {}", proxy);
         } else if let Some(php) = &site.php_cgi_path {
@@ -870,6 +905,195 @@ fn start_https_server(port: u16, host: String, sites: Vec<SiteConfig>) {
     }
 }
 
+fn start_http3_server(port: u16, host: String, sites: Vec<SiteConfig>) {
+    for site in &sites {
+        init_site_static(site);
+    }
+
+    let mut domain_map: HashMap<String, Arc<SiteConfig>> = HashMap::new();
+    let mut default_config: Option<Arc<SiteConfig>> = None;
+
+    for site in &sites {
+        let site_arc = Arc::new(site.clone());
+
+        if site.domains.is_empty() {
+            if default_config.is_none() {
+                default_config = Some(Arc::clone(&site_arc));
+            }
+        } else {
+            for domain in &site.domains {
+                domain_map.insert(domain.clone(), Arc::clone(&site_arc));
+            }
+        }
+    }
+
+    let default_config = default_config.unwrap_or_else(|| {
+        Arc::new(SiteConfig {
+            name: "fallback".to_string(),
+            host: host.clone(),
+            port,
+            https_port: None,
+            static_dir: "./static".to_string(),
+            index_file: "index.html".to_string(),
+            domains: Vec::new(),
+            cert_path: None,
+            key_path: None,
+            proxy_pass: None,
+            php_cgi_path: None,
+            rewrite_rules: Vec::new(),
+            http_version: "3.0".to_string(),
+        })
+    });
+
+    let domain_map = Arc::new(domain_map);
+
+    let tls_config = match sites.first().and_then(|s| load_or_generate_cert(s)) {
+        Some(config) => config,
+        None => {
+            eprintln!("Failed to create TLS config for HTTP/3 port {}", port);
+            return;
+        }
+    };
+
+    let quic_tls_config = match QuicServerConfig::try_from(tls_config) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("Failed to create QUIC TLS config: {}", e);
+            return;
+        }
+    };
+    let quic_server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_tls_config));
+
+    let addr = format!("{}:{}", host, port);
+    let socket_addr: std::net::SocketAddr = match addr.parse() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("Invalid address for HTTP/3: {}", e);
+            return;
+        }
+    };
+
+    let endpoint = match QuinnEndpoint::server(quic_server_config, socket_addr) {
+        Ok(ep) => ep,
+        Err(e) => {
+            eprintln!("Failed to bind QUIC endpoint to {}: {}", addr, e);
+            return;
+        }
+    };
+
+    println!("\n=== HTTP/3 (QUIC) Port {} ===", port);
+    for site in &sites {
+        println!("  🚀 Site '{}' (HTTP/{})", site.name, site.http_version);
+        if let Some(proxy) = &site.proxy_pass {
+            println!("     📡 Proxy: {}", proxy);
+        } else if let Some(php) = &site.php_cgi_path {
+            println!("     🐘 PHP-CGI: {}", php);
+            println!("     📁 Static: {}", site.static_dir);
+        } else {
+            println!("     📁 Static: {}", site.static_dir);
+        }
+        if !site.domains.is_empty() {
+            println!("     🌐 Domains: {}", site.domains.join(", "));
+        } else {
+            println!("     🌐 Domains: (default)");
+        }
+    }
+
+    thread::spawn(move || {
+        futures::executor::block_on(async move {
+            while let Some(incoming) = endpoint.accept().await {
+                let domain_map = Arc::clone(&domain_map);
+                let default_config = Arc::clone(&default_config);
+
+                thread::spawn(move || {
+                    futures::executor::block_on(async move {
+                        match incoming.await {
+                            Ok(conn) => {
+                                handle_quic_connection(conn, domain_map, default_config).await;
+                            }
+                            Err(e) => {
+                                eprintln!("Failed to accept QUIC connection: {}", e);
+                            }
+                        }
+                    });
+                });
+            }
+        });
+    });
+}
+
+async fn handle_quic_connection(
+    conn: quinn::Connection,
+    domain_map: Arc<HashMap<String, Arc<SiteConfig>>>,
+    default_config: Arc<SiteConfig>,
+) {
+    loop {
+        match conn.accept_bi().await {
+            Ok((send, recv)) => {
+                let domain_map = Arc::clone(&domain_map);
+                let default_config = Arc::clone(&default_config);
+                thread::spawn(move || {
+                    futures::executor::block_on(async move {
+                        handle_quic_stream(send, recv, domain_map, default_config).await;
+                    });
+                });
+            }
+            Err(quinn::ConnectionError::ApplicationClosed { .. }) => {
+                break;
+            }
+            Err(e) => {
+                eprintln!("QUIC stream error: {}", e);
+                break;
+            }
+        }
+    }
+}
+
+async fn handle_quic_stream(
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    domain_map: Arc<HashMap<String, Arc<SiteConfig>>>,
+    default_config: Arc<SiteConfig>,
+) {
+    let mut buffer = Vec::new();
+    let mut temp = [0u8; 4096];
+
+    loop {
+        match recv.read(&mut temp).await {
+            Ok(Some(n)) => {
+                buffer.extend_from_slice(&temp[..n]);
+                if n < 4096 {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(_) => return,
+        }
+    }
+
+    let request = String::from_utf8_lossy(&buffer);
+    let (method, path, _, host, body) = parse_request(&request);
+
+    let config = if !host.is_empty() {
+        let host_without_port = strip_port_from_host(host).to_lowercase();
+        domain_map.get(&host_without_port).cloned().unwrap_or_else(|| {
+            eprintln!("No domain match for '{}', using default", host);
+            Arc::clone(&default_config)
+        })
+    } else {
+        Arc::clone(&default_config)
+    };
+
+    let response = match method {
+        "GET" => handle_request(&method, &path, &body, &config),
+        "POST" => handle_request(&method, &path, &body, &config),
+        _ => build_response(&config.http_version, 405, "Method Not Allowed", "text/plain", b"405 Method Not Allowed"),
+    };
+
+    let _ = send.write_all(&response).await;
+    let _ = send.finish();
+}
+
 fn create_sample_configs() {
     let sites_dir = Path::new("sites");
     
@@ -894,6 +1118,8 @@ https_port=8443
 static_dir=./static/site1
 index=index.html
 domains=site1.local,www.site1.local
+# HTTP协议版本：1.0、1.1、2.0、3.0（默认3.0）
+http_version=3.0
 # SSL证书配置（可选，不配置则自动生成自签名证书）
 # cert_path=./certs/site1.crt
 # key_path=./certs/site1.key
@@ -923,6 +1149,7 @@ fn main() {
 
     let mut http_port_groups: HashMap<(String, u16), Vec<SiteConfig>> = HashMap::new();
     let mut https_port_groups: HashMap<(String, u16), Vec<SiteConfig>> = HashMap::new();
+    let mut http3_port_groups: HashMap<(String, u16), Vec<SiteConfig>> = HashMap::new();
 
     for config in &site_configs {
         http_port_groups
@@ -935,6 +1162,13 @@ fn main() {
                 .entry((config.host.clone(), https_port))
                 .or_insert_with(Vec::new)
                 .push(config.clone());
+
+            if config.http_version == "3.0" {
+                http3_port_groups
+                    .entry((config.host.clone(), https_port))
+                    .or_insert_with(Vec::new)
+                    .push(config.clone());
+            }
         }
     }
 
@@ -949,6 +1183,12 @@ fn main() {
     for ((host, port), sites) in https_port_groups {
         threads.push(thread::spawn(move || {
             start_https_server(port, host, sites);
+        }));
+    }
+
+    for ((host, port), sites) in http3_port_groups {
+        threads.push(thread::spawn(move || {
+            start_http3_server(port, host, sites);
         }));
     }
 
